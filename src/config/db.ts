@@ -1,9 +1,8 @@
 import mongoose from 'mongoose';
-import type { MongoMemoryServer } from 'mongodb-memory-server';
 import { env } from './env.js';
 import { logger } from '../utils/logger.js';
 
-let memoryServer: MongoMemoryServer | null = null;
+let memoryServer: { getUri(): string; stop(): Promise<unknown> } | null = null;
 let usingInMemoryDb = false;
 
 export function isUsingInMemoryDb(): boolean {
@@ -39,8 +38,13 @@ export async function connectDatabase(): Promise<void> {
 
 export async function startInMemoryMongo(): Promise<string> {
   if (!memoryServer) {
-    const { MongoMemoryServer: MMS } = await import('mongodb-memory-server');
-    memoryServer = await MMS.create({
+    const pkg = 'mongodb-memory-server';
+    const { MongoMemoryServer } = (await import(pkg)) as {
+      MongoMemoryServer: {
+        create(opts: unknown): Promise<{ getUri(): string; stop(): Promise<unknown> }>;
+      };
+    };
+    memoryServer = await MongoMemoryServer.create({
       instance: {
         dbName: 'bookmart_logistics_lab',
       },
