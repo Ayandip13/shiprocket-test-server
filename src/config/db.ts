@@ -18,14 +18,15 @@ export async function connectDatabase(): Promise<void> {
   }
 
   try {
+    const isRemote = env.MONGODB_URI.startsWith('mongodb+srv://');
     await mongoose.connect(env.MONGODB_URI, {
-      serverSelectionTimeoutMS: 3500,
+      serverSelectionTimeoutMS: isRemote ? 12000 : 3500,
     });
     usingInMemoryDb = false;
     logger.info({ uri: env.MONGODB_URI.replace(/\/\/.*@/, '//***@') }, 'Connected to MongoDB');
   } catch (err) {
-    if (env.NODE_ENV === 'production') {
-      logger.error({ err }, 'Failed to connect to MongoDB in production');
+    if (env.NODE_ENV === 'production' || env.MONGODB_URI.startsWith('mongodb+srv://')) {
+      logger.error({ err }, 'Failed to connect to MongoDB');
       throw err;
     }
     logger.warn(
