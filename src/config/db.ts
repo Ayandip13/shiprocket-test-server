@@ -1,0 +1,66 @@
+import mongoose from 'mongoose';
+import type { MongoMemoryServer } from 'mongodb-memory-server';
+import { env } from './env.js';
+import { logger } from '../utils/logger.js';
+
+let memoryServer: MongoMemoryServer | null = null;
+let usingInMemoryDb = false;
+
+export function isUsingInMemoryDb(): boolean {
+  return usingInMemoryDb;
+}
+
+export async function connectDatabase(): Promise<void> {
+  if (mongoose.connection.readyState === 1) return;
+
+  if (env.USE_IN_MEMORY_DB && env.NODE_ENV !== 'production') {
+    await startInMemoryMongo();
+    return;
+  }
+
+  try {
+    await mongoose.connect(env.MONGODB_URI, {
+      serverSelectionTimeoutMS: 3500,
+    });
+    usingInMemoryDb = false;
+    logger.info({ uri: env.MONGODB_URI.replace(/\/\/.*@/, '//***@') }, 'Connected to MongoDB');
+  } catch (err) {
+    if (env.NODE_ENV === 'production') {
+      logger.error({ err }, 'Failed to connect to MongoDB in production');
+      throw err;
+    }
+    logger.warn(
+      { err: (err as Error).message },
+      'Local MongoDB unreachable; falling back to mongodb-memory-server for development'
+    );
+    await startInMemoryMongo();
+  }
+}
+
+export async function startInMemoryMongo(): Promise<string> {
+  if (!memoryServer) {
+    const { MongoMemoryServer: MMS } = await import('mongodb-memory-server');
+    memoryServer = await MMS.create({
+      instance: {
+        dbName: 'bookmart_logistics_lab',
+      },
+    });
+  }
+  const uri = memoryServer.getUri();
+  await mongoose.connect(uri);
+  usingInMemoryDb = true;
+  logger.info('Connected to mongodb-memory-server');
+  return uri;
+}
+
+export async function disconnectDatabase(): Promise<void> {
+  if (mongoose.connection.readyState !== 0) {
+    await mongoose.disconnect();
+  }
+  if (memoryServer) {
+    await memoryServer.stop();
+    memoryServer = null;
+    usingInMemoryDb = false;
+  }
+}
+
