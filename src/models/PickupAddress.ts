@@ -24,7 +24,7 @@ export interface IPickupAddress extends Document {
   locationAccuracyMeters?: number;
   locationVerifiedAt?: Date;
   geocodingProvider?: string;
-  providerName: 'mock' | 'shiprocket' | 'porter';
+  providerName: 'mock' | 'shiprocket' | 'porter' | 'shiprocket_quick';
   externalPickupId?: string;
   registrationStatus: PickupRegistrationStatus;
   verificationStatus: PickupVerificationStatus;
@@ -56,7 +56,7 @@ const pickupAddressSchema = new Schema<IPickupAddress>(
     locationAccuracyMeters: { type: Number },
     locationVerifiedAt: { type: Date },
     geocodingProvider: { type: String },
-    providerName: { type: String, enum: ['mock', 'shiprocket', 'porter'], default: 'mock' },
+    providerName: { type: String, enum: ['mock', 'shiprocket', 'porter', 'shiprocket_quick'], default: 'mock' },
     externalPickupId: { type: String },
     registrationStatus: {
       type: String,

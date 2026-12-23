@@ -30,12 +30,27 @@ const envSchema = z.object({
 
   // Hybrid Multi-Provider Logistics configuration
   SHIPROCKET_ENABLED: booleanString.default(true),
+  SHIPROCKET_STANDARD_ENABLED: booleanString.default(true),
+  SHIPROCKET_HYPERLOCAL_ENABLED: booleanString.default(true),
+  SHIPROCKET_QUICK_ENABLED: booleanString.default(true),
   PORTER_ENABLED: booleanString.default(true),
   SHIPROCKET_MODE: z.enum(['mock', 'live_readonly', 'live_write']).optional(),
+  SHIPROCKET_HYPERLOCAL_MODE: z.enum(['mock', 'live_readonly', 'live_write']).optional(),
+  SHIPROCKET_QUICK_MODE: z.enum(['mock', 'live_readonly', 'live_write']).default('mock'),
   PORTER_MODE: z.enum(['mock', 'live_readonly', 'live_write']).default('mock'),
+  ENABLE_LIVE_SHIPROCKET_QUICK_WRITES: booleanString.default(false),
   HYPERLOCAL_MAX_DISTANCE_KM: z.coerce.number().min(1).max(100).default(15),
   HYPERLOCAL_ROUTING_MODE: z
-    .enum(['offer_both', 'prefer_porter', 'porter_only_local'])
+    .enum([
+      'offer_both',
+      'prefer_porter',
+      'porter_only_local',
+      'OFFER_ALL_ELIGIBLE',
+      'PREFER_HYPERLOCAL',
+      'PREFER_LOWEST_COST',
+      'PREFER_EARLIEST_ARRIVAL',
+      'STANDARD_ONLY',
+    ])
     .default('offer_both'),
 
   // Porter live integration configuration
@@ -61,8 +76,9 @@ const envSchema = z.object({
   USE_IN_MEMORY_DB: booleanString.default(false),
 });
 
-export type AppEnv = Omit<z.infer<typeof envSchema>, 'SHIPROCKET_MODE'> & {
+export type AppEnv = Omit<z.infer<typeof envSchema>, 'SHIPROCKET_MODE' | 'SHIPROCKET_HYPERLOCAL_MODE'> & {
   SHIPROCKET_MODE: 'mock' | 'live_readonly' | 'live_write';
+  SHIPROCKET_HYPERLOCAL_MODE: 'mock' | 'live_readonly' | 'live_write';
 };
 
 export function loadEnv(overrides: Record<string, string | undefined> = {}): AppEnv {
@@ -76,6 +92,7 @@ export function loadEnv(overrides: Record<string, string | undefined> = {}): App
 
   const raw = parsed.data;
   const shiprocketMode = raw.SHIPROCKET_MODE || raw.LOGISTICS_MODE;
+  const shiprocketHyperlocalMode = raw.SHIPROCKET_HYPERLOCAL_MODE || shiprocketMode;
 
   if (raw.LOGISTICS_MODE === 'live_write' || shiprocketMode === 'live_write') {
     if (!raw.ENABLE_LIVE_SHIPROCKET_WRITES) {
@@ -104,7 +121,18 @@ export function loadEnv(overrides: Record<string, string | undefined> = {}): App
     );
   }
 
-  if (raw.NODE_ENV === 'test' && (raw.LOGISTICS_MODE === 'live_write' || raw.PORTER_MODE === 'live_write')) {
+  if (raw.SHIPROCKET_QUICK_MODE === 'live_write' && !raw.ENABLE_LIVE_SHIPROCKET_QUICK_WRITES) {
+    throw new Error(
+      'Unsafe configuration: SHIPROCKET_QUICK_MODE=live_write requires ENABLE_LIVE_SHIPROCKET_QUICK_WRITES=true'
+    );
+  }
+
+  if (
+    raw.NODE_ENV === 'test' &&
+    (raw.LOGISTICS_MODE === 'live_write' ||
+      raw.PORTER_MODE === 'live_write' ||
+      raw.SHIPROCKET_QUICK_MODE === 'live_write')
+  ) {
     throw new Error(
       'Unsafe configuration: live_write mode is forbidden in test environment'
     );
@@ -113,6 +141,7 @@ export function loadEnv(overrides: Record<string, string | undefined> = {}): App
   return {
     ...raw,
     SHIPROCKET_MODE: shiprocketMode,
+    SHIPROCKET_HYPERLOCAL_MODE: shiprocketHyperlocalMode,
   };
 }
 

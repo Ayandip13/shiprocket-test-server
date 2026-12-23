@@ -17,7 +17,9 @@ import {
   getLogisticsProvider,
   getRuntimeLogisticsConfig,
 } from '../services/logistics/logistics.factory.js';
-import { getAllProviderCapabilities, getPorterProvider } from '../services/logistics/core/logistics.registry.js';
+import { getAllProviderCapabilities, getPorterProvider, getShiprocketProvider } from '../services/logistics/core/logistics.registry.js';
+import { ShiprocketQuickProvider } from '../services/logistics/providers/shiprocket/shiprocket-quick.provider.js';
+import { env } from '../config/env.js';
 import {
   evaluateDeliveryEligibility,
   getEffectiveRoutingPolicy,
@@ -709,6 +711,256 @@ export async function adminSetMockDistanceOverride(
       { pickupPincode, deliveryPincode, distanceKm, routeAvailable },
       'Mock distance override set'
     );
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function adminTestShiprocketHyperlocal(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const schema = z.object({
+      pickupPincode: z.string().regex(/^[1-9][0-9]{5}$/),
+      deliveryPincode: z.string().regex(/^[1-9][0-9]{5}$/),
+      pickupLat: z.number().optional().nullable(),
+      pickupLng: z.number().optional().nullable(),
+      dropLat: z.number().optional().nullable(),
+      dropLng: z.number().optional().nullable(),
+      weightKg: z.coerce.number().positive().default(0.5),
+      lengthCm: z.coerce.number().positive().default(22),
+      breadthCm: z.coerce.number().positive().default(15),
+      heightCm: z.coerce.number().positive().default(4),
+      declaredValue: z.coerce.number().positive().default(350),
+      cod: z.boolean().default(false),
+      strategy: z.enum(['only_local', 'coordinate_hyperlocal']).default('only_local'),
+    });
+    const parsed = schema.parse(req.body);
+    const sr = getShiprocketProvider(env.SHIPROCKET_HYPERLOCAL_MODE);
+
+    if (!('getHyperlocalCourierOptions' in sr)) {
+      throw new AppError('UNSUPPORTED_OPERATION', 'Active Shiprocket provider does not support hyperlocal', 501);
+    }
+
+    const result = await (
+      sr as unknown as {
+        getHyperlocalCourierOptions: (arg: unknown) => Promise<unknown>;
+      }
+    ).getHyperlocalCourierOptions({
+      pickupPincode: parsed.pickupPincode,
+      deliveryPincode: parsed.deliveryPincode,
+      pickupCoords:
+        typeof parsed.pickupLat === 'number' && typeof parsed.pickupLng === 'number'
+          ? { latitude: parsed.pickupLat, longitude: parsed.pickupLng }
+          : null,
+      dropCoords:
+        typeof parsed.dropLat === 'number' && typeof parsed.dropLng === 'number'
+          ? { latitude: parsed.dropLat, longitude: parsed.dropLng }
+          : null,
+      parcel: {
+        weightKg: parsed.weightKg,
+        lengthCm: parsed.lengthCm,
+        breadthCm: parsed.breadthCm,
+        heightCm: parsed.heightCm,
+        declaredValue: parsed.declaredValue,
+      },
+      cod: parsed.cod,
+      strategy: parsed.strategy,
+      correlationId: req.requestId,
+    });
+
+    sendSuccess(res, result, 'Shiprocket native hyperlocal check completed');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function adminTestShiprocketQuickQuote(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const quick = new ShiprocketQuickProvider(env.SHIPROCKET_QUICK_MODE);
+    const quotes = await quick.getQuotes({
+      ...req.body,
+      correlationId: req.requestId,
+    });
+    sendSuccess(res, { mode: env.SHIPROCKET_QUICK_MODE, quotes }, 'Shiprocket Quick quotes fetched');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function adminTestReverseServiceability(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const schema = z.object({
+      pickupPincode: z.string().regex(/^[1-9][0-9]{5}$/),
+      deliveryPincode: z.string().regex(/^[1-9][0-9]{5}$/),
+      weightKg: z.coerce.number().positive().default(0.5),
+      lengthCm: z.coerce.number().positive().default(22),
+      breadthCm: z.coerce.number().positive().default(15),
+      heightCm: z.coerce.number().positive().default(4),
+      declaredValue: z.coerce.number().positive().default(350),
+      qcCheck: z.boolean().default(false),
+    });
+    const parsed = schema.parse(req.body);
+    const sr = getShiprocketProvider(env.SHIPROCKET_MODE);
+    const result = await (
+      sr as unknown as {
+        getReverseServiceability: (arg: unknown) => Promise<unknown>;
+      }
+    ).getReverseServiceability({
+      pickupPincode: parsed.pickupPincode,
+      deliveryPincode: parsed.deliveryPincode,
+      parcel: {
+        weightKg: parsed.weightKg,
+        lengthCm: parsed.lengthCm,
+        breadthCm: parsed.breadthCm,
+        heightCm: parsed.heightCm,
+        declaredValue: parsed.declaredValue,
+      },
+      qcCheck: parsed.qcCheck,
+      correlationId: req.requestId,
+    });
+    sendSuccess(res, result, 'Reverse serviceability checked');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function adminGetNdrOverview(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const [ndrShipments, rtoShipments] = await Promise.all([
+      Shipment.find({ normalizedStatus: { $in: ['NDR', 'DELIVERY_FAILED'] } })
+        .populate('sellerId', 'shopName')
+        .sort({ updatedAt: -1 })
+        .limit(50)
+        .lean(),
+      Shipment.find({ normalizedStatus: { $in: ['RTO_INITIATED', 'RTO_DELIVERED'] } })
+        .populate('sellerId', 'shopName')
+        .sort({ updatedAt: -1 })
+        .limit(50)
+        .lean(),
+    ]);
+
+    let providerNdr: unknown = null;
+    try {
+      const sr = getShiprocketProvider(env.SHIPROCKET_MODE);
+      if ('getNdrShipments' in sr) {
+        providerNdr = await (
+          sr as unknown as { getNdrShipments: (c?: string) => Promise<unknown> }
+        ).getNdrShipments(req.requestId);
+      }
+    } catch (e) {
+      providerNdr = { unavailableReason: (e as Error).message };
+    }
+
+    sendSuccess(res, { ndrShipments, rtoShipments, providerNdr }, 'NDR & RTO overview fetched');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function adminGetBillingReconciliation(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const shipments = await Shipment.find()
+      .populate('sellerId', 'shopName')
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
+
+    const ledger = shipments.map((s) => {
+      const quotedPaise = s.quotedChargePaise ?? Math.round((s.shippingQuotation || 0) * 100);
+      const actualPaise = s.actualChargePaise ?? quotedPaise;
+      const fareAdjustmentPaise = s.fareAdjustmentPaise ?? Math.max(0, actualPaise - quotedPaise);
+      const cancellationChargePaise = s.cancellationChargePaise ?? 0;
+      const rtoChargePaise =
+        s.normalizedStatus === 'RTO_DELIVERED' || s.normalizedStatus === 'RTO_INITIATED'
+          ? actualPaise
+          : 0;
+      return {
+        shipmentId: s._id,
+        orderRef: s.externalOrderReference,
+        provider: s.provider || s.logisticsProvider,
+        mode: s.operatingMode,
+        status: s.normalizedStatus,
+        quotedPaise,
+        actualPaise,
+        differencePaise: actualPaise - quotedPaise,
+        fareAdjustmentPaise,
+        rtoChargePaise,
+        cancellationChargePaise,
+        totalLogisticsExpensePaise: actualPaise + rtoChargePaise + cancellationChargePaise,
+      };
+    });
+
+    let walletBalance: unknown = null;
+    try {
+      const sr = getShiprocketProvider(env.SHIPROCKET_MODE);
+      if ('getWalletBalance' in sr) {
+        walletBalance = await (
+          sr as unknown as { getWalletBalance: (c?: string) => Promise<unknown> }
+        ).getWalletBalance(req.requestId);
+      }
+    } catch (e) {
+      walletBalance = { unavailableReason: (e as Error).message };
+    }
+
+    sendSuccess(res, { ledger, walletBalance }, 'Billing & reconciliation fetched');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function adminRunWestBengalSuite(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const scenarios = [
+      { id: 'A', name: 'Nearby Delivery (Sodepur -> Khardaha)', pickupPincode: '700110', deliveryPincode: '700114' },
+      { id: 'B', name: 'Reverse Nearby (Khardaha -> Sodepur)', pickupPincode: '700114', deliveryPincode: '700110' },
+      { id: 'C', name: 'Same PIN Delivery (700110 -> 700110)', pickupPincode: '700110', deliveryPincode: '700110' },
+      { id: 'D', name: 'Kolkata City (College St -> Park St)', pickupPincode: '700073', deliveryPincode: '700016' },
+      { id: 'E', name: 'College St -> Naihati', pickupPincode: '700073', deliveryPincode: '743165' },
+      { id: 'F', name: 'Regional (Kolkata -> Krishnanagar)', pickupPincode: '700073', deliveryPincode: '741101' },
+      { id: 'G', name: 'Long Distance (Kolkata -> Siliguri)', pickupPincode: '700073', deliveryPincode: '734001' },
+    ];
+
+    const results = await Promise.all(
+      scenarios.map(async (sc) => {
+        const cmp = await compareProvidersDirect({
+          pickupPincode: sc.pickupPincode,
+          deliveryPincode: sc.deliveryPincode,
+          weightKg: 0.5,
+          lengthCm: 22,
+          breadthCm: 15,
+          heightCm: 4,
+          declaredValue: 350,
+          paymentMethod: 'PREPAID',
+          correlationId: req.requestId,
+        });
+        return { scenarioId: sc.id, name: sc.name, ...cmp };
+      })
+    );
+
+    sendSuccess(res, { scenarios: results }, 'West Bengal serviceability suite completed');
   } catch (err) {
     next(err);
   }

@@ -816,5 +816,302 @@ export class ShiprocketProvider implements LogisticsProvider {
       raw: resp,
     };
   }
+
+  /**
+   * Native Shiprocket Hyperlocal Serviceability:
+   * - strategy 'only_local': GET /courier/serviceability/?only_local=1
+   * - strategy 'coordinate_hyperlocal': GET /courier/serviceability/?is_new_hyperlocal=1&lat_from=...&long_from=...&lat_to=...&long_to=...
+   */
+  async getHyperlocalCourierOptions(input: {
+    pickupPincode: string;
+    deliveryPincode: string;
+    pickupCoords?: { latitude: number; longitude: number } | null;
+    dropCoords?: { latitude: number; longitude: number } | null;
+    parcel: ServiceabilityInput['parcel'];
+    cod: boolean;
+    strategy: 'only_local' | 'coordinate_hyperlocal';
+    correlationId?: string;
+  }): Promise<ShippingQuoteResult & { rawCouriersCount: number }> {
+    const params: Record<string, unknown> = {
+      pickup_postcode: input.pickupPincode,
+      delivery_postcode: input.deliveryPincode,
+      weight: input.parcel.weightKg,
+      cod: input.cod ? 1 : 0,
+      length: input.parcel.lengthCm,
+      breadth: input.parcel.breadthCm,
+      height: input.parcel.heightCm,
+      declared_value: input.parcel.declaredValue,
+    };
+
+    if (input.strategy === 'only_local') {
+      params.only_local = 1;
+    } else {
+      if (
+        !input.pickupCoords ||
+        !input.dropCoords ||
+        !Number.isFinite(input.pickupCoords.latitude) ||
+        !Number.isFinite(input.pickupCoords.longitude) ||
+        !Number.isFinite(input.dropCoords.latitude) ||
+        !Number.isFinite(input.dropCoords.longitude)
+      ) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Coordinate-based Shiprocket hyperlocal check (is_new_hyperlocal=1) requires valid lat_from, long_from, lat_to, long_to',
+          400
+        );
+      }
+      params.is_new_hyperlocal = 1;
+      params.lat_from = input.pickupCoords.latitude;
+      params.long_from = input.pickupCoords.longitude;
+      params.lat_to = input.dropCoords.latitude;
+      params.long_to = input.dropCoords.longitude;
+    }
+
+    const resp = await this.request<{
+      status?: number;
+      data?: {
+        available_courier_companies?: Array<{
+          courier_company_id: number;
+          courier_name: string;
+          freight_charge: number;
+          cod_charges?: number;
+          rate?: number;
+          etd?: string;
+          estimated_delivery_days?: string | number;
+          etd_hours?: number;
+          cod?: number;
+          is_surface?: boolean;
+          is_hyperlocal?: boolean;
+          rating?: number;
+        }>;
+      };
+    }>('GET', '/courier/serviceability/', {
+      params,
+      correlationId: input.correlationId,
+      idempotent: true,
+    });
+
+    const rawCouriers = resp?.data?.available_courier_companies || [];
+    const couriers: CourierOption[] = rawCouriers.map((c) => {
+      const freightCharge = Number(c.freight_charge ?? c.rate ?? 0);
+      const codCharge = input.cod ? Number(c.cod_charges ?? 0) : 0;
+      const totalCharge = Number(c.rate ?? freightCharge + codCharge);
+      const estimatedDeliveryDays = Number(c.estimated_delivery_days ?? 0) || 0;
+      return {
+        courierId: Number(c.courier_company_id),
+        courierName: c.courier_name,
+        freightCharge,
+        codCharge,
+        totalCharge,
+        estimatedDeliveryDays,
+        estimatedDeliveryDate: c.etd || '',
+        etdHours: c.etd_hours,
+        codAvailable: Number(c.cod) === 1,
+        transportMode: c.is_hyperlocal ? 'Hyperlocal' : c.is_surface ? 'Surface' : 'Air',
+        rating: c.rating,
+        isSimulated: false,
+      };
+    });
+
+    return {
+      provider: 'shiprocket',
+      mode: this.mode,
+      pickupPincode: input.pickupPincode,
+      deliveryPincode: input.deliveryPincode,
+      serviceable: couriers.length > 0,
+      couriers,
+      rawCouriersCount: rawCouriers.length,
+      providerRef: `SR-HL-${Date.now()}`,
+    };
+  }
+
+  /**
+   * Reverse / QC-enabled Serviceability: GET /courier/serviceability/?is_return=1&qc_check=1
+   */
+  async getReverseServiceability(input: {
+    pickupPincode: string;
+    deliveryPincode: string;
+    parcel: ServiceabilityInput['parcel'];
+    qcCheck?: boolean;
+    correlationId?: string;
+  }): Promise<ShippingQuoteResult> {
+    const resp = await this.request<{
+      data?: {
+        available_courier_companies?: Array<{
+          courier_company_id: number;
+          courier_name: string;
+          freight_charge: number;
+          rate?: number;
+          etd?: string;
+          estimated_delivery_days?: string | number;
+          etd_hours?: number;
+          is_surface?: boolean;
+          rating?: number;
+        }>;
+      };
+    }>('GET', '/courier/serviceability/', {
+      params: {
+        pickup_postcode: input.pickupPincode,
+        delivery_postcode: input.deliveryPincode,
+        weight: input.parcel.weightKg,
+        cod: 0,
+        is_return: 1,
+        ...(input.qcCheck ? { qc_check: 1 } : {}),
+        length: input.parcel.lengthCm,
+        breadth: input.parcel.breadthCm,
+        height: input.parcel.heightCm,
+        declared_value: input.parcel.declaredValue,
+      },
+      correlationId: input.correlationId,
+      idempotent: true,
+    });
+
+    const rawCouriers = resp?.data?.available_courier_companies || [];
+    const couriers: CourierOption[] = rawCouriers.map((c) => ({
+      courierId: Number(c.courier_company_id),
+      courierName: c.courier_name,
+      freightCharge: Number(c.freight_charge ?? c.rate ?? 0),
+      codCharge: 0,
+      totalCharge: Number(c.rate ?? c.freight_charge ?? 0),
+      estimatedDeliveryDays: Number(c.estimated_delivery_days ?? 0) || 4,
+      estimatedDeliveryDate: c.etd || '',
+      etdHours: c.etd_hours,
+      codAvailable: false,
+      transportMode: c.is_surface ? 'Surface' : 'Air',
+      rating: c.rating,
+      isSimulated: false,
+    }));
+
+    return {
+      provider: 'shiprocket',
+      mode: this.mode,
+      pickupPincode: input.pickupPincode,
+      deliveryPincode: input.deliveryPincode,
+      serviceable: couriers.length > 0,
+      couriers,
+      providerRef: `SR-REV-${Date.now()}`,
+    };
+  }
+
+  /**
+   * Forward Shipment Wrapper API: POST /shipments/create/forward-shipment
+   * Strictly guarded by live_write + ENABLE_LIVE_SHIPROCKET_WRITES + writeAuthorized.
+   */
+  async createForwardShipmentWrapper(
+    input: CreateShipmentOrderInput & {
+      mode?: 'Surface' | 'Air';
+      courierId?: number;
+      requestPickup?: boolean;
+      printLabel?: boolean;
+      generateManifest?: boolean;
+    }
+  ) {
+    this.assertWriteAllowed('createForwardShipmentWrapper', input.writeAuthorized);
+
+    const resp = await this.request<{
+      status?: number;
+      payload?: {
+        order_id?: number;
+        shipment_id?: number;
+        awb_code?: string;
+        courier_company_id?: number;
+        courier_name?: string;
+        label_url?: string;
+        manifest_url?: string;
+      };
+    }>('POST', '/shipments/create/forward-shipment', {
+      data: {
+        mode: input.mode || 'Surface',
+        request_pickup: input.requestPickup ?? false,
+        print_label: input.printLabel ?? false,
+        generate_manifest: input.generateManifest ?? false,
+        ...(input.courierId ? { courier_id: input.courierId } : {}),
+        order_id: input.externalOrderReference,
+        order_date: input.orderDate,
+        pickup_location: input.pickupLocationName,
+        billing_customer_name: input.billingCustomerName,
+        billing_last_name: input.billingLastName || '',
+        billing_address: input.billingAddress,
+        billing_city: input.billingCity,
+        billing_pincode: input.billingPincode,
+        billing_state: input.billingState,
+        billing_country: input.billingCountry || 'India',
+        billing_email: input.billingEmail,
+        billing_phone: input.billingPhone,
+        shipping_is_billing: input.shippingIsBilling,
+        order_items: input.orderItems.map((i) => ({
+          name: i.name,
+          sku: i.sku,
+          units: i.units,
+          selling_price: i.sellingPrice,
+        })),
+        payment_method: input.paymentMethod,
+        sub_total: input.subTotal,
+        length: input.parcel.lengthCm,
+        breadth: input.parcel.breadthCm,
+        height: input.parcel.heightCm,
+        weight: input.parcel.weightKg,
+      },
+      correlationId: input.correlationId,
+      idempotent: false,
+    });
+
+    return resp;
+  }
+
+  /**
+   * Read-only Wallet Balance: GET /account/details/wallet-balance
+   */
+  async getWalletBalance(correlationId?: string): Promise<unknown> {
+    return this.request('GET', '/account/details/wallet-balance', {
+      correlationId,
+      idempotent: true,
+    });
+  }
+
+  /**
+   * Read-only Billing Statement: GET /billing/statement
+   */
+  async getBillingStatement(
+    params: { page?: number; perPage?: number; from?: string; to?: string } = {},
+    correlationId?: string
+  ): Promise<unknown> {
+    return this.request('GET', '/billing/statement', {
+      params: {
+        page: params.page ?? 1,
+        per_page: params.perPage ?? 20,
+        ...(params.from ? { from: params.from } : {}),
+        ...(params.to ? { to: params.to } : {}),
+      },
+      correlationId,
+      idempotent: true,
+    });
+  }
+
+  /**
+   * Read-only NDR List: GET /ndr/all
+   */
+  async getNdrShipments(correlationId?: string): Promise<unknown> {
+    return this.request('GET', '/ndr/all', {
+      correlationId,
+      idempotent: true,
+    });
+  }
+
+  /**
+   * NDR Action: POST /ndr/:awb/action (write-guarded)
+   */
+  async submitNdrAction(
+    awb: string,
+    payload: { action: 're-attempt' | 'return'; comments?: string },
+    options?: { correlationId?: string; writeAuthorized?: boolean }
+  ): Promise<unknown> {
+    this.assertWriteAllowed('submitNdrAction', options?.writeAuthorized);
+    return this.request('POST', `/ndr/${encodeURIComponent(awb)}/action`, {
+      data: payload,
+      correlationId: options?.correlationId,
+      idempotent: false,
+    });
+  }
 }
 

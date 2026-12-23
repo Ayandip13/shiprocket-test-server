@@ -440,5 +440,140 @@ export class MockLogisticsProvider implements LogisticsProvider {
     );
     return result;
   }
+
+  async getHyperlocalCourierOptions(input: {
+    pickupPincode: string;
+    deliveryPincode: string;
+    pickupCoords?: { latitude: number; longitude: number } | null;
+    dropCoords?: { latitude: number; longitude: number } | null;
+    parcel: ServiceabilityInput['parcel'];
+    cod: boolean;
+    strategy: 'only_local' | 'coordinate_hyperlocal';
+    correlationId?: string;
+  }): Promise<ShippingQuoteResult & { rawCouriersCount: number }> {
+    const endpoint =
+      input.strategy === 'only_local'
+        ? '/mock/courier/serviceability/?only_local=1'
+        : '/mock/courier/serviceability/?is_new_hyperlocal=1';
+
+    if (
+      input.strategy === 'coordinate_hyperlocal' &&
+      (!input.pickupCoords ||
+        !input.dropCoords ||
+        !Number.isFinite(input.pickupCoords.latitude) ||
+        !Number.isFinite(input.pickupCoords.longitude) ||
+        !Number.isFinite(input.dropCoords.latitude) ||
+        !Number.isFinite(input.dropCoords.longitude))
+    ) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Coordinate-based Shiprocket hyperlocal check (is_new_hyperlocal=1) requires valid lat_from, long_from, lat_to, long_to',
+        400
+      );
+    }
+
+    if (
+      input.deliveryPincode.startsWith('999') ||
+      input.deliveryPincode.startsWith('998') ||
+      input.pickupPincode.startsWith('999')
+    ) {
+      const empty = {
+        provider: 'mock' as const,
+        mode: 'mock' as const,
+        pickupPincode: input.pickupPincode,
+        deliveryPincode: input.deliveryPincode,
+        serviceable: false,
+        couriers: [],
+        rawCouriersCount: 0,
+        providerRef: `MOCK-SR-HL-EMPTY-${Date.now()}`,
+      };
+      await this.logMockCall(endpoint, 'GET', input, empty, 200, input.correlationId);
+      return empty;
+    }
+
+    // In mock mode, simulate Shiprocket native hyperlocal couriers only when intra-city prefix matches (e.g. 700xxx -> 700xxx)
+    const sameMetro = input.pickupPincode.slice(0, 3) === input.deliveryPincode.slice(0, 3);
+    const couriers: CourierOption[] = sameMetro
+      ? [
+          {
+            courierId: 951,
+            courierName: 'Shadowfax Local (Simulated SR Hyperlocal)',
+            freightCharge: 49,
+            codCharge: input.cod ? 20 : 0,
+            totalCharge: input.cod ? 69 : 49,
+            estimatedDeliveryDays: 0,
+            estimatedDeliveryDate: addDaysIso(0),
+            etdHours: 3,
+            codAvailable: true,
+            transportMode: 'Hyperlocal',
+            rating: 4.4,
+            recommendationTag: 'FASTEST',
+            isSimulated: true,
+          },
+        ]
+      : [];
+
+    const res = {
+      provider: 'mock' as const,
+      mode: 'mock' as const,
+      pickupPincode: input.pickupPincode,
+      deliveryPincode: input.deliveryPincode,
+      serviceable: couriers.length > 0,
+      couriers,
+      rawCouriersCount: couriers.length,
+      providerRef: `MOCK-SR-HL-${Date.now()}`,
+    };
+    await this.logMockCall(endpoint, 'GET', input, res, 200, input.correlationId);
+    return res;
+  }
+
+  async getReverseServiceability(input: {
+    pickupPincode: string;
+    deliveryPincode: string;
+    parcel: ServiceabilityInput['parcel'];
+    qcCheck?: boolean;
+    correlationId?: string;
+  }): Promise<ShippingQuoteResult> {
+    const couriers: CourierOption[] = [
+      {
+        courierId: 961,
+        courierName: input.qcCheck
+          ? 'Delhivery Reverse QC (Simulated)'
+          : 'Delhivery Reverse Surface (Simulated)',
+        freightCharge: 65,
+        codCharge: 0,
+        totalCharge: 65,
+        estimatedDeliveryDays: 4,
+        estimatedDeliveryDate: addDaysIso(4),
+        codAvailable: false,
+        transportMode: 'Surface',
+        rating: 4.5,
+        isSimulated: true,
+      },
+    ];
+    const res: ShippingQuoteResult = {
+      provider: 'mock',
+      mode: 'mock',
+      pickupPincode: input.pickupPincode,
+      deliveryPincode: input.deliveryPincode,
+      serviceable: true,
+      couriers,
+      providerRef: `MOCK-SR-REV-${Date.now()}`,
+    };
+    await this.logMockCall('/mock/courier/serviceability/?is_return=1', 'GET', input, res, 200, input.correlationId);
+    return res;
+  }
+
+  async getWalletBalance(correlationId?: string) {
+    const res = { data: { balance_amount: '1500.00', currency: 'INR', isSimulated: true } };
+    await this.logMockCall('/mock/account/details/wallet-balance', 'GET', {}, res, 200, correlationId);
+    return res;
+  }
+
+  async getNdrShipments(correlationId?: string) {
+    const res = { data: [], isSimulated: true };
+    await this.logMockCall('/mock/ndr/all', 'GET', {}, res, 200, correlationId);
+    return res;
+  }
 }
 

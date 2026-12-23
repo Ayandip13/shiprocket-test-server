@@ -22,6 +22,12 @@ import {
   getAdminPorterBookings,
   simulateMockPorterEvent,
   adminSetMockDistanceOverride,
+  adminTestShiprocketHyperlocal,
+  adminTestShiprocketQuickQuote,
+  adminTestReverseServiceability,
+  adminGetNdrOverview,
+  adminGetBillingReconciliation,
+  adminRunWestBengalSuite,
   adminServiceabilitySchema,
   simulateEventSchema,
 } from '../controllers/admin.controller.js';
@@ -60,6 +66,14 @@ router.post('/logistics/porter/test-quote', adminTestPorterQuote);
 router.get('/logistics/porter/bookings', getAdminPorterBookings);
 router.post('/logistics/mock/porter/simulate-event', simulateMockPorterEvent);
 router.post('/logistics/mock/distance-override', adminSetMockDistanceOverride);
+
+// Phase 3 Shiprocket Ecosystem & Advanced Logistics Routes
+router.post('/logistics/shiprocket/test-hyperlocal', adminTestShiprocketHyperlocal);
+router.post('/logistics/shiprocket-quick/test-quote', adminTestShiprocketQuickQuote);
+router.post('/logistics/shiprocket/test-reverse-serviceability', adminTestReverseServiceability);
+router.get('/logistics/ndr', adminGetNdrOverview);
+router.get('/logistics/billing-reconciliation', adminGetBillingReconciliation);
+router.post('/logistics/west-bengal-suite', adminRunWestBengalSuite);
 
 export default router;
 

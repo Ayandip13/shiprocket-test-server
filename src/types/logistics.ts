@@ -43,14 +43,43 @@ export const SHIPMENT_STATUSES = [
 export type NormalizedShipmentStatus = (typeof SHIPMENT_STATUSES)[number];
 
 export type OperatingMode = 'mock' | 'live_readonly' | 'live_write';
-export type ProviderName = 'mock' | 'shiprocket' | 'porter';
-export type LogisticsProviderId = 'shiprocket' | 'porter';
-export type HyperlocalRoutingMode = 'offer_both' | 'prefer_porter' | 'porter_only_local';
+export type ProviderName = 'mock' | 'shiprocket' | 'porter' | 'shiprocket_quick';
+export type LogisticsProviderId = 'shiprocket' | 'porter' | 'shiprocket_quick';
+
+export type ServiceChannel =
+  | 'SHIPROCKET_STANDARD'
+  | 'SHIPROCKET_NATIVE_HYPERLOCAL'
+  | 'SHIPROCKET_QUICK'
+  | 'PORTER_DIRECT';
+
+export type DeliveryServiceCategory =
+  | 'HYPERLOCAL_EXPRESS'
+  | 'SAME_DAY'
+  | 'NEXT_DAY'
+  | 'STANDARD_SURFACE'
+  | 'STANDARD_AIR'
+  | 'STANDARD_OTHER'
+  | 'DOCUMENT_DELIVERY'
+  | 'REVERSE_LOGISTICS'
+  | 'INTERNATIONAL'
+  | 'CARGO';
+
+export type HyperlocalRoutingMode =
+  | 'offer_both'
+  | 'prefer_porter'
+  | 'porter_only_local'
+  | 'OFFER_ALL_ELIGIBLE'
+  | 'PREFER_HYPERLOCAL'
+  | 'PREFER_LOWEST_COST'
+  | 'PREFER_EARLIEST_ARRIVAL'
+  | 'STANDARD_ONLY';
 
 export type DistanceSource =
   | 'ROAD_ROUTE'
   | 'PROVIDER_RESPONSE'
   | 'STRAIGHT_LINE_ESTIMATE'
+  | 'STRAIGHT_LINE'
+  | 'POSTAL_CENTROID'
   | 'MOCK'
   | 'UNAVAILABLE';
 
