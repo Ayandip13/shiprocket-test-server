@@ -4,8 +4,11 @@ import { Seller } from '../models/Seller.js';
 import { PickupAddress } from '../models/PickupAddress.js';
 import { FulfillmentOrder } from '../models/FulfillmentOrder.js';
 import { Shipment } from '../models/Shipment.js';
+import { TrackingEvent } from '../models/TrackingEvent.js';
 import { Product } from '../models/Product.js';
 import { getLogisticsProvider } from '../services/logistics/logistics.factory.js';
+import { ShiprocketQuickProvider } from '../services/logistics/providers/shiprocket/shiprocket-quick.provider.js';
+import { geocodeAddress } from '../services/logistics/geo/geocoding.service.js';
 import {
   assignCourierToShipment,
   confirmFulfillmentBySeller,
@@ -13,6 +16,7 @@ import {
   generateLabelForShipment,
   markPackageReadyBySeller,
   schedulePickupForShipment,
+  syncParentOrderStatus,
 } from '../services/fulfillment.service.js';
 import {
   acceptPorterFulfillment,
@@ -301,9 +305,12 @@ export async function markFulfillmentReady(
     });
     if (!fulfillment) throw new AppError('NOT_FOUND', 'Fulfillment order not found', 404);
 
-    if (fulfillment.selectedLogisticsProvider === 'porter') {
+    if (
+      fulfillment.selectedLogisticsProvider === 'porter' ||
+      fulfillment.selectedLogisticsProvider === 'shiprocket_quick'
+    ) {
       const updated = await markPorterPackageReady(fulfillment, req.body?.verifiedWeightGrams);
-      sendSuccess(res, { fulfillment: updated }, 'Porter package marked ready for dispatch');
+      sendSuccess(res, { fulfillment: updated }, 'Hyperlocal package marked ready for dispatch');
       return;
     }
 
@@ -400,6 +407,141 @@ export async function dispatchFulfillment(
         approveFareChange: Boolean(req.body?.approveFareChange),
       });
       sendSuccess(res, result, 'Porter booking dispatched');
+      return;
+    }
+
+    if (fulfillment.selectedLogisticsProvider === 'shiprocket_quick') {
+      if (fulfillment.fulfillmentStatus !== 'PACKAGE_READY') {
+        throw new AppError(
+          'INVALID_STATE_TRANSITION',
+          `Shiprocket Quick dispatch requires PACKAGE_READY status (current: ${fulfillment.fulfillmentStatus})`,
+          400
+        );
+      }
+      if (fulfillment.shipmentId) {
+        const existing = await Shipment.findById(fulfillment.shipmentId);
+        if (existing) {
+          sendSuccess(res, { fulfillment, shipment: existing }, 'Shiprocket Quick booking already exists');
+          return;
+        }
+      }
+      const mode = fulfillment.providerExecutionMode || 'mock';
+      const quick = new ShiprocketQuickProvider(mode);
+      const pSnap = fulfillment.pickupAddressSnapshot as unknown as {
+        latitude?: number | null;
+        longitude?: number | null;
+      };
+      const dSnap = fulfillment.deliveryAddressSnapshot as unknown as {
+        latitude?: number | null;
+        longitude?: number | null;
+      };
+      let pLat = pSnap.latitude ?? null;
+      let pLng = pSnap.longitude ?? null;
+      let dLat = dSnap.latitude ?? null;
+      let dLng = dSnap.longitude ?? null;
+      if ((pLat == null || pLng == null) && mode === 'mock') {
+        const pg = await geocodeAddress({
+          addressLine1: fulfillment.pickupAddressSnapshot.addressLine1,
+          city: fulfillment.pickupAddressSnapshot.city,
+          state: fulfillment.pickupAddressSnapshot.state,
+          pincode: fulfillment.pickupAddressSnapshot.pincode,
+        });
+        pLat = pg.latitude ?? null;
+        pLng = pg.longitude ?? null;
+      }
+      if ((dLat == null || dLng == null) && mode === 'mock') {
+        const dg = await geocodeAddress({
+          addressLine1: fulfillment.deliveryAddressSnapshot.addressLine1,
+          city: fulfillment.deliveryAddressSnapshot.city,
+          state: fulfillment.deliveryAddressSnapshot.state,
+          pincode: fulfillment.deliveryAddressSnapshot.pincode,
+        });
+        dLat = dg.latitude ?? null;
+        dLng = dg.longitude ?? null;
+      }
+      if (pLat == null || pLng == null || dLat == null || dLng == null) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Verified pickup and delivery coordinates are required for Shiprocket Quick dispatch',
+          400
+        );
+      }
+
+      const booking = await quick.createBooking({
+        externalOrderReference: fulfillment.fulfillmentNumber,
+        quoteRef: String(fulfillment.selectedQuoteId || fulfillment.fulfillmentNumber),
+        courierName: fulfillment.selectedCourier?.courierName || 'Shiprocket Quick Rider',
+        vehicleType: fulfillment.selectedCourier?.transportMode === 'Three-Wheeler' ? 'THREE_WHEELER' : 'TWO_WHEELER',
+        pickup: {
+          contactName: fulfillment.pickupAddressSnapshot.contactName,
+          phone: fulfillment.pickupAddressSnapshot.phone,
+          addressLine1: fulfillment.pickupAddressSnapshot.addressLine1,
+          city: fulfillment.pickupAddressSnapshot.city,
+          pincode: fulfillment.pickupAddressSnapshot.pincode,
+          latitude: pLat,
+          longitude: pLng,
+        },
+        drop: {
+          contactName: fulfillment.deliveryAddressSnapshot.contactName,
+          phone: fulfillment.deliveryAddressSnapshot.phone,
+          addressLine1: fulfillment.deliveryAddressSnapshot.addressLine1,
+          city: fulfillment.deliveryAddressSnapshot.city,
+          pincode: fulfillment.deliveryAddressSnapshot.pincode,
+          latitude: dLat,
+          longitude: dLng,
+        },
+        weightKg: fulfillment.packageDetails.weightKg,
+        declaredValueInr: fulfillment.packageDetails.declaredValue,
+        quotedChargePaise: fulfillment.quotedShippingChargePaise || 0,
+        correlationId: req.requestId,
+        writeAuthorized: Boolean(req.body?.writeAuthorized),
+      });
+
+      const shippingInr = Math.round((fulfillment.quotedShippingChargePaise || 0) / 100);
+      const shipment = await Shipment.create({
+        fulfillmentOrderId: fulfillment._id,
+        parentOrderId: fulfillment.parentOrderId,
+        sellerId: fulfillment.sellerId,
+        buyerId: fulfillment.buyerId,
+        logisticsProvider: 'shiprocket_quick',
+        provider: 'shiprocket_quick',
+        bookingChannel: 'SHIPROCKET_QUICK',
+        operatingMode: mode,
+        isSimulated: booking.isMock,
+        externalOrderReference: fulfillment.fulfillmentNumber,
+        externalOrderId: booking.providerBookingId,
+        externalShipmentId: booking.providerBookingId,
+        providerBookingId: booking.providerBookingId,
+        courierId: 0,
+        courierName: booking.courierName,
+        shippingQuotation: shippingInr,
+        shippingCharge: shippingInr,
+        quotedChargePaise: fulfillment.quotedShippingChargePaise || 0,
+        actualShippingChargePaise: fulfillment.quotedShippingChargePaise || 0,
+        trackingUrl: booking.trackingUrl,
+        pickupStatus: 'REQUESTED',
+        pickupReference: booking.providerBookingId,
+        normalizedStatus: 'BOOKING_CREATED',
+        originalProviderStatus: booking.status,
+        lastSyncedAt: new Date(),
+      });
+
+      fulfillment.shipmentId = shipment._id;
+      fulfillment.fulfillmentStatus = 'PICKUP_SCHEDULED';
+      await fulfillment.save();
+
+      await TrackingEvent.create({
+        shipmentId: shipment._id,
+        eventStatus: 'BOOKING_CREATED',
+        originalStatus: booking.status,
+        eventDescription: `Shiprocket Quick booking created (${booking.courierName})`,
+        location: fulfillment.pickupAddressSnapshot.city,
+        eventTimestamp: new Date(),
+        eventSource: booking.isMock ? 'mock_simulation' : 'provider_api',
+      });
+
+      await syncParentOrderStatus(fulfillment.parentOrderId);
+      sendSuccess(res, { fulfillment, shipment, booking }, 'Shiprocket Quick booking dispatched');
       return;
     }
 

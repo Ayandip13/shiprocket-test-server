@@ -3,7 +3,9 @@ import { DistanceSource, OperatingMode } from '../types/logistics.js';
 
 export interface INormalizedDeliveryOptionDoc {
   quoteId: string;
-  provider: 'shiprocket' | 'porter';
+  provider: 'shiprocket' | 'porter' | 'shiprocket_quick';
+  bookingChannel?: 'SHIPROCKET_STANDARD' | 'SHIPROCKET_NATIVE_HYPERLOCAL' | 'SHIPROCKET_QUICK' | 'PORTER_DIRECT';
+  serviceCategory?: string;
   serviceType: 'HYPERLOCAL_EXPRESS' | 'STANDARD_COURIER';
   serviceName: string;
   courierId: number | null;
@@ -45,10 +47,11 @@ export interface IDeliveryQuotation extends Document {
   eligibilitySnapshot: Record<string, unknown>;
   options: INormalizedDeliveryOptionDoc[];
   selectedOptionQuoteId?: string;
-  selectedProvider?: 'shiprocket' | 'porter';
+  selectedProvider?: 'shiprocket' | 'porter' | 'shiprocket_quick';
   executionModes: {
     shiprocket: OperatingMode;
     porter: OperatingMode;
+    shiprocketQuick?: OperatingMode;
   };
   expiresAt: Date;
   createdAt: Date;
@@ -76,10 +79,11 @@ const deliveryQuotationSchema = new Schema<IDeliveryQuotation>(
     eligibilitySnapshot: { type: Schema.Types.Mixed, default: {} },
     options: { type: [Schema.Types.Mixed] as unknown as INormalizedDeliveryOptionDoc[], default: [] },
     selectedOptionQuoteId: { type: String },
-    selectedProvider: { type: String, enum: ['shiprocket', 'porter'] },
+    selectedProvider: { type: String, enum: ['shiprocket', 'porter', 'shiprocket_quick'] },
     executionModes: {
       shiprocket: { type: String, enum: ['mock', 'live_readonly', 'live_write'] },
       porter: { type: String, enum: ['mock', 'live_readonly', 'live_write'] },
+      shiprocketQuick: { type: String, enum: ['mock', 'live_readonly', 'live_write'] },
     },
     expiresAt: { type: Date, required: true, index: true },
   },

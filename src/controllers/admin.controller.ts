@@ -910,6 +910,7 @@ export async function adminGetBillingReconciliation(
     });
 
     let walletBalance: unknown = null;
+    let statement: unknown = null;
     try {
       const sr = getShiprocketProvider(env.SHIPROCKET_MODE);
       if ('getWalletBalance' in sr) {
@@ -917,11 +918,17 @@ export async function adminGetBillingReconciliation(
           sr as unknown as { getWalletBalance: (c?: string) => Promise<unknown> }
         ).getWalletBalance(req.requestId);
       }
+      if ('getBillingStatement' in sr) {
+        statement = await (
+          sr as unknown as { getBillingStatement: (c?: string) => Promise<unknown> }
+        ).getBillingStatement(req.requestId);
+      }
     } catch (e) {
-      walletBalance = { unavailableReason: (e as Error).message };
+      walletBalance = walletBalance ?? { unavailableReason: (e as Error).message };
+      statement = statement ?? { unavailableReason: (e as Error).message };
     }
 
-    sendSuccess(res, { ledger, walletBalance }, 'Billing & reconciliation fetched');
+    sendSuccess(res, { ledger, walletBalance, statement }, 'Billing & reconciliation fetched');
   } catch (err) {
     next(err);
   }
@@ -961,6 +968,117 @@ export async function adminRunWestBengalSuite(
     );
 
     sendSuccess(res, { scenarios: results }, 'West Bengal serviceability suite completed');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function adminTestForwardShipmentWrapper(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const body = req.body || {};
+    const requestedMode = body.mode === 'mock' ? 'mock' : env.SHIPROCKET_MODE;
+    const sr = getShiprocketProvider(requestedMode);
+
+    if (!('createForwardShipmentWrapper' in sr)) {
+      throw new AppError('UNSUPPORTED_OPERATION', 'Forward shipment wrapper not supported by provider', 400);
+    }
+
+    const result = await (
+      sr as unknown as {
+        createForwardShipmentWrapper: (input: Record<string, unknown>) => Promise<unknown>;
+      }
+    ).createForwardShipmentWrapper({
+      externalOrderReference: body.orderId || `BM-WRAP-${Date.now()}`,
+      orderDate: body.orderDate || new Date().toISOString().slice(0, 16).replace('T', ' '),
+      pickupLocationName: body.pickupLocation || 'CollegeStreet_Primary',
+      billingCustomerName: body.billingCustomerName || 'Ayan Paul',
+      billingAddress: body.billingAddress || '42 Station Road, Naihati',
+      billingCity: body.billingCity || 'Naihati',
+      billingPincode: body.billingPincode || '743165',
+      billingState: body.billingState || 'West Bengal',
+      billingCountry: 'India',
+      billingEmail: body.billingEmail || 'buyer@bookmart.example',
+      billingPhone: body.billingPhone || '9876543210',
+      shippingIsBilling: true,
+      orderItems: body.orderItems || [
+        { name: 'Pather Panchali', sku: 'BK-001', units: 1, sellingPrice: 350 },
+      ],
+      paymentMethod: body.paymentMethod === 'COD' ? 'COD' : 'Prepaid',
+      shippingCharges: Number(body.shippingCharges ?? 45),
+      subTotal: Number(body.subTotal ?? 350),
+      parcel: {
+        weightKg: Number(body.weightKg ?? 0.5),
+        lengthCm: Number(body.lengthCm ?? 22),
+        breadthCm: Number(body.breadthCm ?? 15),
+        heightCm: Number(body.heightCm ?? 4),
+        declaredValue: Number(body.subTotal ?? 350),
+      },
+      courierId: body.courierId ? Number(body.courierId) : undefined,
+      requestPickup: Boolean(body.requestPickup),
+      generateLabel: Boolean(body.generateLabel),
+      generateManifest: Boolean(body.generateManifest),
+      correlationId: req.requestId,
+      writeAuthorized: Boolean(body.writeAuthorized),
+    });
+
+    sendSuccess(res, { mode: requestedMode, result }, 'Forward shipment wrapper executed');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function adminTestExchangeOrder(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const body = req.body || {};
+    const requestedMode = body.mode === 'mock' ? 'mock' : env.SHIPROCKET_MODE;
+    const sr = getShiprocketProvider(requestedMode);
+
+    if (!('createExchangeOrder' in sr)) {
+      throw new AppError('UNSUPPORTED_OPERATION', 'Exchange order not supported by provider', 400);
+    }
+
+    const result = await (
+      sr as unknown as {
+        createExchangeOrder: (input: Record<string, unknown>) => Promise<unknown>;
+      }
+    ).createExchangeOrder({
+      exchangeOrderId: body.orderId || `BM-EXC-${Date.now()}`,
+      returnOrderId: body.returnOrderId || `BM-RET-${Date.now()}`,
+      orderDate: body.orderDate || new Date().toISOString().slice(0, 16).replace('T', ' '),
+      sellerPickupLocationId: body.sellerLocationName || 'CollegeStreet_Primary',
+      sellerShippingLocationId: body.sellerLocationName || 'CollegeStreet_Primary',
+      paymentMethod: body.paymentMethod === 'COD' ? 'COD' : 'Prepaid',
+      buyerShippingFirstName: body.buyerPickupName || 'Ayan Paul',
+      buyerShippingEmail: body.buyerPickupEmail || 'buyer@bookmart.example',
+      buyerShippingAddress: body.buyerPickupAddress || '42 Station Road, Naihati',
+      buyerShippingCity: body.buyerPickupCity || 'Naihati',
+      buyerShippingState: body.buyerPickupState || 'West Bengal',
+      buyerShippingPincode: body.buyerPickupPincode || '743165',
+      buyerShippingPhone: body.buyerPickupPhone || '9876543210',
+      orderItems: body.orderItems || [
+        { name: 'Pather Panchali', sku: 'BK-001', units: 1, sellingPrice: 350 },
+      ],
+      subTotal: Number(body.subTotal ?? 350),
+      parcel: {
+        weightKg: Number(body.weightKg ?? 0.5),
+        lengthCm: Number(body.lengthCm ?? 22),
+        breadthCm: Number(body.breadthCm ?? 15),
+        heightCm: Number(body.heightCm ?? 4),
+        declaredValue: Number(body.subTotal ?? 350),
+      },
+      correlationId: req.requestId,
+      writeAuthorized: Boolean(body.writeAuthorized),
+    });
+
+    sendSuccess(res, { mode: requestedMode, result }, 'Exchange order executed');
   } catch (err) {
     next(err);
   }

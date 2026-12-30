@@ -5,6 +5,7 @@ import {
   getOrderById,
   cancelOrder,
   requestReturn,
+  createExchange,
   createOrderSchema,
 } from '../controllers/order.controller.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
@@ -18,6 +19,7 @@ router.get('/', requireRole('buyer'), listBuyerOrders);
 router.get('/:id', getOrderById);
 router.post('/:id/cancel', cancelOrder);
 router.post('/:id/return', requireRole('buyer'), requestReturn);
+router.post('/:id/exchange', requireRole('buyer', 'admin'), createExchange);
 
 export default router;
 

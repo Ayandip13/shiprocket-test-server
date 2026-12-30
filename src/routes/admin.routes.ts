@@ -28,6 +28,8 @@ import {
   adminGetNdrOverview,
   adminGetBillingReconciliation,
   adminRunWestBengalSuite,
+  adminTestForwardShipmentWrapper,
+  adminTestExchangeOrder,
   adminServiceabilitySchema,
   simulateEventSchema,
 } from '../controllers/admin.controller.js';
@@ -74,6 +76,8 @@ router.post('/logistics/shiprocket/test-reverse-serviceability', adminTestRevers
 router.get('/logistics/ndr', adminGetNdrOverview);
 router.get('/logistics/billing-reconciliation', adminGetBillingReconciliation);
 router.post('/logistics/west-bengal-suite', adminRunWestBengalSuite);
+router.post('/logistics/shiprocket/forward-shipment', adminTestForwardShipmentWrapper);
+router.post('/logistics/shiprocket/test-exchange', adminTestExchangeOrder);
 
 export default router;
 

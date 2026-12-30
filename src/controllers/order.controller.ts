@@ -14,6 +14,9 @@ import { TrackingEvent } from '../models/TrackingEvent.js';
 import { getLogisticsProvider } from '../services/logistics/logistics.factory.js';
 import { syncParentOrderStatus } from '../services/fulfillment.service.js';
 import { cancelPorterBookingForShipment } from '../services/logistics/workflows/porter.workflow.js';
+import { ShiprocketQuickProvider } from '../services/logistics/providers/shiprocket/shiprocket-quick.provider.js';
+import { MockLogisticsProvider } from '../services/logistics/mock/mockLogistics.provider.js';
+import { ShiprocketProvider } from '../services/logistics/shiprocket/shiprocket.provider.js';
 import { env } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
@@ -97,7 +100,8 @@ export async function createOrder(req: Request, res: Response, next: NextFunctio
       items: Array<Record<string, unknown>>;
       packageDetails: Record<string, unknown>;
       selectedCourier: Record<string, unknown>;
-      selectedLogisticsProvider: 'shiprocket' | 'porter';
+      selectedLogisticsProvider: 'shiprocket' | 'porter' | 'shiprocket_quick';
+      bookingChannel: string;
       deliveryServiceType: string;
       selectedQuoteId?: mongoose.Types.ObjectId;
       quotedShippingChargePaise: number;
@@ -129,7 +133,8 @@ export async function createOrder(req: Request, res: Response, next: NextFunctio
         const sellerDoc = await Seller.findById(group.sellerId).lean();
         const sellerPrepMins = sellerDoc?.averagePreparationMinutes ?? 30;
 
-        let selectedProvider: 'shiprocket' | 'porter' = 'shiprocket';
+        let selectedProvider: 'shiprocket' | 'porter' | 'shiprocket_quick' = 'shiprocket';
+        let selectedBookingChannel = 'SHIPROCKET_STANDARD';
         let selectedServiceType = 'STANDARD_COURIER';
         let shippingChargeInr = 0;
         let shippingChargePaise = 0;
@@ -179,6 +184,13 @@ export async function createOrder(req: Request, res: Response, next: NextFunctio
           }
 
           selectedProvider = opt.provider;
+          selectedBookingChannel =
+            opt.bookingChannel ||
+            (opt.provider === 'porter'
+              ? 'PORTER_DIRECT'
+              : opt.provider === 'shiprocket_quick'
+              ? 'SHIPROCKET_QUICK'
+              : 'SHIPROCKET_STANDARD');
           selectedServiceType = opt.serviceType;
           shippingChargePaise = opt.estimatedChargePaise;
           shippingChargeInr = Math.round(opt.estimatedChargePaise / 100);
@@ -187,7 +199,19 @@ export async function createOrder(req: Request, res: Response, next: NextFunctio
           execMode =
             selectedProvider === 'porter'
               ? uQuote.executionModes?.porter || env.PORTER_MODE
+              : selectedProvider === 'shiprocket_quick'
+              ? uQuote.executionModes?.shiprocketQuick || env.SHIPROCKET_QUICK_MODE
               : uQuote.executionModes?.shiprocket || env.SHIPROCKET_MODE;
+          if (opt.isMock && execMode === 'live_write') {
+            throw new AppError(
+              'FORBIDDEN',
+              'Mock quotations can never trigger live bookings',
+              403
+            );
+          }
+          if (opt.isMock) {
+            execMode = 'mock';
+          }
           if (opt.estimatedDeliveryAt && !Number.isNaN(Date.parse(opt.estimatedDeliveryAt))) {
             estArrivalAt = new Date(opt.estimatedDeliveryAt);
           }
@@ -359,6 +383,7 @@ export async function createOrder(req: Request, res: Response, next: NextFunctio
           },
           selectedCourier: selectedCourierSnapshot,
           selectedLogisticsProvider: selectedProvider,
+          bookingChannel: selectedBookingChannel,
           deliveryServiceType: selectedServiceType,
           selectedQuoteId: unifiedQuoteObjId,
           quotedShippingChargePaise: shippingChargePaise,
@@ -414,6 +439,7 @@ export async function createOrder(req: Request, res: Response, next: NextFunctio
         packageDetails: f.packageDetails,
         selectedCourier: f.selectedCourier,
         selectedLogisticsProvider: f.selectedLogisticsProvider,
+        bookingChannel: f.bookingChannel,
         deliveryServiceType: f.deliveryServiceType,
         selectedQuoteId: f.selectedQuoteId,
         quotedShippingChargePaise: f.quotedShippingChargePaise,
@@ -534,6 +560,30 @@ export async function cancelOrder(req: Request, res: Response, next: NextFunctio
           correlationId: req.requestId,
           writeAuthorized: Boolean(writeAuthorized),
         });
+      } else if (f.selectedLogisticsProvider === 'shiprocket_quick' && f.shipmentId) {
+        const shipment = await Shipment.findById(f.shipmentId);
+        if (shipment) {
+          const quick = new ShiprocketQuickProvider(shipment.operatingMode);
+          await quick.cancelBooking(
+            shipment.externalOrderId || shipment.externalShipmentId || '',
+            reason,
+            req.requestId
+          );
+          shipment.normalizedStatus = 'CANCELLED';
+          shipment.originalProviderStatus = 'CANCELLED';
+          shipment.lastSyncedAt = new Date();
+          await shipment.save();
+
+          await TrackingEvent.create({
+            shipmentId: shipment._id,
+            eventStatus: 'CANCELLED',
+            originalStatus: 'CANCELLED',
+            eventDescription: `Shiprocket Quick booking cancelled: ${reason}`,
+            location: f.pickupAddressSnapshot.city,
+            eventTimestamp: new Date(),
+            eventSource: shipment.operatingMode === 'mock' ? 'mock_simulation' : 'provider_api',
+          });
+        }
       } else if (f.shipmentId) {
         const shipment = await Shipment.findById(f.shipmentId);
         if (shipment && shipment.externalOrderId) {
@@ -666,6 +716,109 @@ export async function requestReturn(req: Request, res: Response, next: NextFunct
 
     await syncParentOrderStatus(order._id);
     sendSuccess(res, { fulfillmentStatus: 'RETURN_REQUESTED' }, 'Return requested');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function createExchange(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const {
+      fulfillmentOrderId,
+      reason = 'Incorrect edition / damaged book',
+      writeAuthorized,
+    } = req.body || {};
+    const order = await Order.findById(req.params.id);
+    if (!order) throw new AppError('NOT_FOUND', 'Order not found', 404);
+    if (req.user!.role === 'buyer' && String(order.buyerId) !== req.user!.userId) {
+      throw new AppError('FORBIDDEN', 'Unauthorized to request exchange', 403);
+    }
+
+    const fulfillment = await FulfillmentOrder.findOne({
+      _id: fulfillmentOrderId || order.fulfillmentOrderIds[0],
+      parentOrderId: order._id,
+    });
+    if (!fulfillment) throw new AppError('NOT_FOUND', 'Fulfillment order not found', 404);
+
+    if (fulfillment.fulfillmentStatus !== 'DELIVERED') {
+      throw new AppError(
+        'INVALID_STATE_TRANSITION',
+        'Exchange can only be requested after delivery is completed',
+        400
+      );
+    }
+
+    const shipment = fulfillment.shipmentId ? await Shipment.findById(fulfillment.shipmentId) : null;
+    if (!shipment) throw new AppError('NOT_FOUND', 'Shipment record not found', 404);
+
+    if (shipment.isSimulated && shipment.operatingMode === 'live_write') {
+      throw new AppError('FORBIDDEN', 'Mock shipments cannot trigger live exchange orders', 403);
+    }
+
+    const exchangeOrderId = `${fulfillment.fulfillmentNumber}-EXC`;
+    const isMockMode = shipment.isSimulated || shipment.operatingMode === 'mock';
+    const provider = isMockMode
+      ? new MockLogisticsProvider()
+      : new ShiprocketProvider(shipment.operatingMode);
+
+    const exchangeRes = await provider.createExchangeOrder({
+      exchangeOrderId,
+      returnOrderId: `${fulfillment.fulfillmentNumber}-RET`,
+      orderDate: new Date().toISOString().slice(0, 16).replace('T', ' '),
+      sellerPickupLocationId: fulfillment.pickupAddressSnapshot.pickupLocationName,
+      sellerShippingLocationId: fulfillment.pickupAddressSnapshot.pickupLocationName,
+      paymentMethod: fulfillment.paymentMethod === 'COD' ? 'COD' : 'Prepaid',
+      buyerShippingFirstName: fulfillment.deliveryAddressSnapshot.contactName,
+      buyerShippingEmail: fulfillment.deliveryAddressSnapshot.email || 'buyer@bookmart.example',
+      buyerShippingAddress: fulfillment.deliveryAddressSnapshot.addressLine1,
+      buyerShippingCity: fulfillment.deliveryAddressSnapshot.city,
+      buyerShippingState: fulfillment.deliveryAddressSnapshot.state,
+      buyerShippingPincode: fulfillment.deliveryAddressSnapshot.pincode,
+      buyerShippingPhone: fulfillment.deliveryAddressSnapshot.phone,
+      orderItems: fulfillment.items.map((i) => ({
+        name: i.title,
+        sku: i.sku,
+        units: i.quantity,
+        sellingPrice: i.unitPrice,
+      })),
+      subTotal: fulfillment.subtotal,
+      parcel: {
+        weightKg: fulfillment.packageDetails.weightKg,
+        lengthCm: fulfillment.packageDetails.lengthCm,
+        breadthCm: fulfillment.packageDetails.breadthCm,
+        heightCm: fulfillment.packageDetails.heightCm,
+        declaredValue: fulfillment.packageDetails.declaredValue,
+      },
+      correlationId: req.requestId,
+      writeAuthorized: Boolean(writeAuthorized),
+    });
+
+    fulfillment.fulfillmentStatus = 'RETURN_REQUESTED';
+    await fulfillment.save();
+    shipment.normalizedStatus = 'RETURN_REQUESTED';
+    shipment.originalProviderStatus = 'EXCHANGE REQUESTED';
+    await shipment.save();
+
+    await TrackingEvent.create({
+      shipmentId: shipment._id,
+      eventStatus: 'RETURN_REQUESTED',
+      originalStatus: 'EXCHANGE REQUESTED',
+      eventDescription: `Exchange order ${exchangeOrderId} created: ${reason}`,
+      location: fulfillment.deliveryAddressSnapshot.city,
+      eventTimestamp: new Date(),
+      eventSource: isMockMode ? 'mock_simulation' : 'provider_api',
+    });
+
+    await syncParentOrderStatus(order._id);
+    sendSuccess(
+      res,
+      {
+        exchange: exchangeRes,
+        fulfillmentStatus: fulfillment.fulfillmentStatus,
+      },
+      'Exchange order requested',
+      201
+    );
   } catch (err) {
     next(err);
   }

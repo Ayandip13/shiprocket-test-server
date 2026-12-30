@@ -42,7 +42,8 @@ export interface IFulfillmentOrder extends Document {
   deliveryAddressSnapshot: IAddressSnapshot;
   packageDetails: IPackageDetailsSnapshot;
   selectedCourier: ISelectedCourierSnapshot;
-  selectedLogisticsProvider?: 'shiprocket' | 'porter';
+  selectedLogisticsProvider?: 'shiprocket' | 'porter' | 'shiprocket_quick';
+  bookingChannel?: 'SHIPROCKET_STANDARD' | 'SHIPROCKET_NATIVE_HYPERLOCAL' | 'SHIPROCKET_QUICK' | 'PORTER_DIRECT';
   deliveryServiceType?: string;
   selectedQuoteId?: mongoose.Types.ObjectId;
   quotedShippingChargePaise?: number;
@@ -96,9 +97,14 @@ const fulfillmentOrderSchema = new Schema<IFulfillmentOrder>(
     },
     selectedLogisticsProvider: {
       type: String,
-      enum: ['shiprocket', 'porter'],
+      enum: ['shiprocket', 'porter', 'shiprocket_quick'],
       default: 'shiprocket',
       index: true,
+    },
+    bookingChannel: {
+      type: String,
+      enum: ['SHIPROCKET_STANDARD', 'SHIPROCKET_NATIVE_HYPERLOCAL', 'SHIPROCKET_QUICK', 'PORTER_DIRECT'],
+      default: 'SHIPROCKET_STANDARD',
     },
     deliveryServiceType: { type: String, default: 'STANDARD_COURIER' },
     selectedQuoteId: { type: Schema.Types.ObjectId, ref: 'DeliveryQuotation' },

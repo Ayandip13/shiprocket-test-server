@@ -182,11 +182,19 @@ export async function getUnifiedDeliveryOptions(input: UnifiedDeliveryInput) {
 
     const porterProvider = getPorterProvider();
     const shiprocketProvider = getShiprocketProvider();
+    const quickProvider = new ShiprocketQuickProvider(env.SHIPROCKET_QUICK_MODE);
 
     const shouldQueryPorter = eligibility.porter.eligible;
     const shouldQueryShiprocket = eligibility.shiprocket.eligible;
+    const shouldQueryQuick =
+      env.SHIPROCKET_QUICK_ENABLED &&
+      shouldQueryPorter &&
+      pickupLat !== null &&
+      pickupLng !== null &&
+      dropLat !== null &&
+      dropLng !== null;
 
-    const [porterSettled, shiprocketSettled] = await Promise.allSettled([
+    const [porterSettled, shiprocketSettled, quickSettled, srHyperlocalSettled] = await Promise.allSettled([
       shouldQueryPorter && pickupLat !== null && pickupLng !== null && dropLat !== null && dropLng !== null
         ? porterProvider.getQuote({
             pickup: {
@@ -226,6 +234,75 @@ export async function getUnifiedDeliveryOptions(input: UnifiedDeliveryInput) {
             correlationId: input.correlationId,
           })
         : Promise.resolve(null),
+      shouldQueryQuick && pickupLat !== null && pickupLng !== null && dropLat !== null && dropLng !== null
+        ? quickProvider.getQuotes({
+            pickup: {
+              addressLine1: pickup.addressLine1,
+              city: pickup.city,
+              pincode: pickup.pincode,
+              latitude: pickupLat,
+              longitude: pickupLng,
+            },
+            drop: {
+              addressLine1: input.deliveryAddress.addressLine1,
+              city: input.deliveryAddress.city,
+              pincode: input.deliveryAddress.pincode,
+              latitude: dropLat,
+              longitude: dropLng,
+            },
+            distanceKm: eligibility.distance.distanceKm ?? 5,
+            estimatedTravelMinutes: eligibility.distance.estimatedTravelMinutes ?? 30,
+            weightKg: parcel.weightKg,
+            declaredValueInr: parcel.declaredValue,
+            cod: input.paymentMethod === 'COD',
+            correlationId: input.correlationId,
+          })
+        : Promise.resolve(null),
+      shouldQueryShiprocket &&
+      pickupLat !== null &&
+      pickupLng !== null &&
+      dropLat !== null &&
+      dropLng !== null &&
+      'getHyperlocalCourierOptions' in shiprocketProvider
+        ? (
+            shiprocketProvider as unknown as {
+              getHyperlocalCourierOptions: (args: Record<string, unknown>) => Promise<{
+                couriers: Array<{
+                  courierId: number;
+                  courierName: string;
+                  totalCharge: number;
+                  freightCharge: number;
+                  codCharge: number;
+                  etdHours?: number;
+                  estimatedDeliveryDays: number;
+                  estimatedDeliveryDate?: string;
+                  codAvailable: boolean;
+                  transportMode?: string;
+                  recommendationTag?: string;
+                  isSimulated: boolean;
+                }>;
+                providerRef?: string;
+              }>;
+            }
+          ).getHyperlocalCourierOptions({
+            pickupPincode: pickup.pincode,
+            deliveryPincode: input.deliveryAddress.pincode,
+            pickupLatitude: pickupLat,
+            pickupLongitude: pickupLng,
+            deliveryLatitude: dropLat,
+            deliveryLongitude: dropLng,
+            parcel: {
+              weightKg: parcel.weightKg,
+              lengthCm: parcel.lengthCm,
+              breadthCm: parcel.breadthCm,
+              heightCm: parcel.heightCm,
+              declaredValue: parcel.declaredValue,
+            },
+            cod: input.paymentMethod === 'COD',
+            strategy: 'COORDINATE_HYPERLOCAL',
+            correlationId: input.correlationId,
+          })
+        : Promise.resolve(null),
     ]);
 
     const normalizedOptions: INormalizedDeliveryOptionDoc[] = [];
@@ -254,6 +331,8 @@ export async function getUnifiedDeliveryOptions(input: UnifiedDeliveryInput) {
       normalizedOptions.push({
         quoteId: `PTR-${crypto.randomUUID().slice(0, 8)}`,
         provider: 'porter',
+        bookingChannel: 'PORTER_DIRECT',
+        serviceCategory: 'HYPERLOCAL_EXPRESS',
         serviceType: 'HYPERLOCAL_EXPRESS',
         serviceName: pq.isMock ? 'Porter Two-Wheeler (Simulated)' : 'Porter Two-Wheeler',
         courierId: null,
@@ -321,9 +400,19 @@ export async function getUnifiedDeliveryOptions(input: UnifiedDeliveryInput) {
 
       for (const c of sr.couriers) {
         const transitMins = c.etdHours ? c.etdHours * 60 : c.estimatedDeliveryDays * 24 * 60;
+        const classified = classifyDeliveryService({
+          provider: 'shiprocket',
+          courierName: c.courierName,
+          transportMode: c.transportMode,
+          estimatedDeliveryDays: c.estimatedDeliveryDays,
+          etdHours: c.etdHours,
+          isExplicitHyperlocal: false,
+        });
         normalizedOptions.push({
           quoteId: `SR-${c.courierId}-${legacyQuote._id}`,
           provider: 'shiprocket',
+          bookingChannel: 'SHIPROCKET_STANDARD',
+          serviceCategory: classified.serviceCategory,
           serviceType: 'STANDARD_COURIER',
           serviceName: c.courierName,
           courierId: c.courierId,
@@ -347,6 +436,88 @@ export async function getUnifiedDeliveryOptions(input: UnifiedDeliveryInput) {
           isMock: c.isSimulated,
           availabilityStatus: 'AVAILABLE',
           providerQuoteRef: sr.providerRef,
+        });
+      }
+    }
+
+    // Process Shiprocket Quick results
+    if (quickSettled.status === 'rejected') {
+      const msg = (quickSettled.reason as Error)?.message || 'Shiprocket Quick quotation failed';
+      providerErrors.push({ provider: 'shiprocket_quick', message: msg });
+    } else if (quickSettled.value) {
+      for (const q of quickSettled.value) {
+        const totalMinutes = sellerPrepMinutes + q.estimatedPickupMinutes + q.estimatedTransitMinutes;
+        const estDeliveryAt = new Date(Date.now() + totalMinutes * 60_000).toISOString();
+        const estPickupAt = new Date(
+          Date.now() + (sellerPrepMinutes + q.estimatedPickupMinutes) * 60_000
+        ).toISOString();
+
+        normalizedOptions.push({
+          quoteId: `SRQ-${crypto.randomUUID().slice(0, 8)}`,
+          provider: 'shiprocket_quick',
+          bookingChannel: 'SHIPROCKET_QUICK',
+          serviceCategory: 'HYPERLOCAL_EXPRESS',
+          serviceType: 'HYPERLOCAL_EXPRESS',
+          serviceName: q.isMock ? `${q.courierName} (Simulated)` : q.courierName,
+          courierId: null,
+          vehicleType: q.vehicleType,
+          currency: 'INR',
+          estimatedChargePaise: q.estimatedChargePaise,
+          freightChargePaise: q.estimatedChargePaise,
+          codChargePaise: 0,
+          distanceKm: eligibility.distance.distanceKm,
+          distanceSource: eligibility.distance.distanceSource,
+          estimatedPickupAt: estPickupAt,
+          estimatedDeliveryAt: estDeliveryAt,
+          estimatedDeliveryDate: estDeliveryAt.slice(0, 10),
+          estimatedTransitMinutes: q.estimatedTransitMinutes,
+          estimatedTotalMinutes: totalMinutes,
+          estimatedDeliveryDays: 0,
+          supportsCOD: q.supportsCOD,
+          transportMode: q.vehicleType === 'THREE_WHEELER' ? 'Three-Wheeler' : 'Two-Wheeler',
+          recommendationTags: [],
+          expiresAt: q.expiresAt.toISOString(),
+          isMock: q.isMock,
+          availabilityStatus: 'AVAILABLE',
+          providerQuoteRef: q.quoteRef,
+        });
+      }
+    }
+
+    // Process Shiprocket Native Hyperlocal results
+    if (srHyperlocalSettled.status === 'fulfilled' && srHyperlocalSettled.value) {
+      const hl = srHyperlocalSettled.value;
+      const hlExpiresAt = new Date(Date.now() + eligibility.policy.shiprocketQuoteTtlSeconds * 1000);
+      for (const c of hl.couriers) {
+        const transitMins = c.etdHours ? c.etdHours * 60 : Math.max(45, c.estimatedDeliveryDays * 24 * 60);
+        normalizedOptions.push({
+          quoteId: `SRHL-${c.courierId}-${crypto.randomUUID().slice(0, 6)}`,
+          provider: 'shiprocket',
+          bookingChannel: 'SHIPROCKET_NATIVE_HYPERLOCAL',
+          serviceCategory: 'HYPERLOCAL_EXPRESS',
+          serviceType: 'HYPERLOCAL_EXPRESS',
+          serviceName: c.courierName,
+          courierId: c.courierId,
+          vehicleType: null,
+          currency: 'INR',
+          estimatedChargePaise: Math.round(c.totalCharge * 100),
+          freightChargePaise: Math.round(c.freightCharge * 100),
+          codChargePaise: Math.round(c.codCharge * 100),
+          distanceKm: eligibility.distance.distanceKm,
+          distanceSource: eligibility.distance.distanceSource,
+          estimatedPickupAt: null,
+          estimatedDeliveryAt: c.estimatedDeliveryDate || null,
+          estimatedDeliveryDate: c.estimatedDeliveryDate || null,
+          estimatedTransitMinutes: transitMins,
+          estimatedTotalMinutes: transitMins + sellerPrepMinutes,
+          estimatedDeliveryDays: c.estimatedDeliveryDays,
+          supportsCOD: c.codAvailable,
+          transportMode: c.transportMode || 'Hyperlocal',
+          recommendationTags: c.recommendationTag ? [c.recommendationTag] : [],
+          expiresAt: hlExpiresAt.toISOString(),
+          isMock: c.isSimulated,
+          availabilityStatus: 'AVAILABLE',
+          providerQuoteRef: hl.providerRef,
         });
       }
     }
@@ -402,6 +573,7 @@ export async function getUnifiedDeliveryOptions(input: UnifiedDeliveryInput) {
       executionModes: {
         shiprocket: env.SHIPROCKET_MODE,
         porter: env.PORTER_MODE,
+        shiprocketQuick: env.SHIPROCKET_QUICK_MODE,
       },
       expiresAt: minExpiry,
     });

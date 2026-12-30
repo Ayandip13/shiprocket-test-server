@@ -922,6 +922,12 @@ export class ShiprocketProvider implements LogisticsProvider {
       couriers,
       rawCouriersCount: rawCouriers.length,
       providerRef: `SR-HL-${Date.now()}`,
+      ...(couriers.length === 0
+        ? {
+            diagnosticNote:
+              'Shiprocket returned 200 OK with 0 hyperlocal couriers for this route/account. This indicates either hyperlocal/Quick is not activated on the Shiprocket account or no hyperlocal partner covers this pickup-drop pair.',
+          }
+        : {}),
     };
   }
 
@@ -1070,21 +1076,81 @@ export class ShiprocketProvider implements LogisticsProvider {
   }
 
   /**
-   * Read-only Billing Statement: GET /billing/statement
+   * Read-only Account Statement: GET /account/details/statement
    */
   async getBillingStatement(
     params: { page?: number; perPage?: number; from?: string; to?: string } = {},
     correlationId?: string
   ): Promise<unknown> {
-    return this.request('GET', '/billing/statement', {
+    return this.request('GET', '/account/details/statement', {
       params: {
         page: params.page ?? 1,
-        per_page: params.perPage ?? 20,
+        ...(params.perPage ? { per_page: params.perPage } : {}),
         ...(params.from ? { from: params.from } : {}),
         ...(params.to ? { to: params.to } : {}),
       },
       correlationId,
       idempotent: true,
+    });
+  }
+
+  /**
+   * Exchange Order Creation: POST /orders/create/exchange (write-guarded)
+   */
+  async createExchangeOrder(
+    input: {
+      exchangeOrderId: string;
+      returnOrderId: string;
+      orderDate: string;
+      sellerPickupLocationId: string;
+      sellerShippingLocationId: string;
+      paymentMethod: 'Prepaid' | 'COD';
+      buyerShippingFirstName: string;
+      buyerShippingEmail: string;
+      buyerShippingAddress: string;
+      buyerShippingCity: string;
+      buyerShippingState: string;
+      buyerShippingCountry?: string;
+      buyerShippingPincode: string;
+      buyerShippingPhone: string;
+      orderItems: Array<{ name: string; sku: string; units: number; sellingPrice: number }>;
+      subTotal: number;
+      parcel: ServiceabilityInput['parcel'];
+      correlationId?: string;
+      writeAuthorized?: boolean;
+    }
+  ) {
+    this.assertWriteAllowed('createExchangeOrder', input.writeAuthorized);
+    return this.request('POST', '/orders/create/exchange', {
+      data: {
+        exchange_order_id: input.exchangeOrderId,
+        return_order_id: input.returnOrderId,
+        order_date: input.orderDate,
+        seller_pickup_location_id: input.sellerPickupLocationId,
+        seller_shipping_location_id: input.sellerShippingLocationId,
+        payment_method: input.paymentMethod.toLowerCase(),
+        buyer_shipping_first_name: input.buyerShippingFirstName,
+        buyer_shipping_email: input.buyerShippingEmail,
+        buyer_shipping_address: input.buyerShippingAddress,
+        buyer_shipping_city: input.buyerShippingCity,
+        buyer_shipping_state: input.buyerShippingState,
+        buyer_shipping_country: input.buyerShippingCountry || 'India',
+        buyer_shipping_pincode: input.buyerShippingPincode,
+        buyer_shipping_phone: input.buyerShippingPhone,
+        order_items: input.orderItems.map((i) => ({
+          name: i.name,
+          sku: i.sku,
+          units: i.units,
+          selling_price: i.sellingPrice,
+        })),
+        sub_total: input.subTotal,
+        length: input.parcel.lengthCm,
+        breadth: input.parcel.breadthCm,
+        height: input.parcel.heightCm,
+        weight: input.parcel.weightKg,
+      },
+      correlationId: input.correlationId,
+      idempotent: false,
     });
   }
 

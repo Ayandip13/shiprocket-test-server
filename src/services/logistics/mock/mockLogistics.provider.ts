@@ -570,6 +570,61 @@ export class MockLogisticsProvider implements LogisticsProvider {
     return res;
   }
 
+  async getBillingStatement(
+    _params: { page?: number; perPage?: number; from?: string; to?: string } = {},
+    correlationId?: string
+  ) {
+    const res = {
+      data: [{ id: 'MOCK-STMT-1', amount: '55.00', type: 'debit', description: 'Simulated freight' }],
+      isSimulated: true,
+    };
+    await this.logMockCall('/mock/account/details/statement', 'GET', {}, res, 200, correlationId);
+    return res;
+  }
+
+  async createForwardShipmentWrapper(input: CreateShipmentOrderInput & {
+    mode?: 'Surface' | 'Air';
+    courierId?: number;
+    requestPickup?: boolean;
+    printLabel?: boolean;
+    generateManifest?: boolean;
+  }) {
+    const suffix = Date.now().toString().slice(-6);
+    const res = {
+      status: 1,
+      isSimulated: true,
+      payload: {
+        order_id: `MOCK-WRAP-ORD-${suffix}`,
+        shipment_id: `MOCK-WRAP-SHP-${suffix}`,
+        awb_code: input.courierId ? `MOCKWRAPAWB${suffix}` : `MOCKWRAPAUTO${suffix}`,
+        courier_company_id: input.courierId || 901,
+        courier_name: 'Bengal Express Surface (Simulated Wrapper)',
+        label_url: input.printLabel ? `/api/v1/logistics/mock-docs/label/MOCK-WRAP-SHP-${suffix}` : undefined,
+        manifest_url: input.generateManifest ? `/api/v1/logistics/mock-docs/manifest/MOCK-WRAP-SHP-${suffix}` : undefined,
+      },
+    };
+    await this.logMockCall('/mock/shipments/create/forward-shipment', 'POST', input, res, 200, input.correlationId);
+    return res;
+  }
+
+  async createExchangeOrder(input: {
+    exchangeOrderId: string;
+    returnOrderId: string;
+    correlationId?: string;
+  }) {
+    const suffix = Date.now().toString().slice(-6);
+    const res = {
+      isSimulated: true,
+      exchange_order_id: input.exchangeOrderId,
+      return_order_id: input.returnOrderId,
+      external_order_id: `MOCK-EXC-ORD-${suffix}`,
+      external_shipment_id: `MOCK-EXC-SHP-${suffix}`,
+      status: 'EXCHANGE_REQUESTED',
+    };
+    await this.logMockCall('/mock/orders/create/exchange', 'POST', input, res, 200, input.correlationId);
+    return res;
+  }
+
   async getNdrShipments(correlationId?: string) {
     const res = { data: [], isSimulated: true };
     await this.logMockCall('/mock/ndr/all', 'GET', {}, res, 200, correlationId);

@@ -183,5 +183,179 @@ describe('Phase 3: Complete Shiprocket Ecosystem, Hyperlocal & WB Suite', () => 
     const porterA = scA.options.find((o: { bookingChannel: string }) => o.bookingChannel === 'PORTER_DIRECT');
     expect(porterA.estimatedChargePaise).toBe(5313);
   });
+
+  it('Executes forward shipment wrapper in mock mode and returns billing statement', async () => {
+    const billRes = await request(app)
+      .get('/api/v1/admin/logistics/billing-reconciliation')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(billRes.status).toBe(200);
+    expect(billRes.body.data.statement).toBeTruthy();
+
+    const wrapRes = await request(app)
+      .post('/api/v1/admin/logistics/shiprocket/forward-shipment')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        mode: 'mock',
+        pickupLocation: 'CollegeStreet_Primary',
+        billingPincode: '743165',
+        weightKg: 0.5,
+      });
+    expect(wrapRes.status).toBe(200);
+    expect(wrapRes.body.data.mode).toBe('mock');
+    expect(wrapRes.body.data.result.isSimulated).toBe(true);
+  });
+
+  it('Completes full SHIPROCKET_QUICK lifecycle and blocks mock-to-live bypass', async () => {
+    const buyerLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'buyer.naihati@bookmart.example', password: 'Buyer@1234' });
+    const buyerToken = buyerLogin.body.data.token;
+
+    const sellerLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'seller.kolkata@bookmart.example', password: 'Seller@1234' });
+    const sellerToken = sellerLogin.body.data.token;
+
+    const booksRes = await request(app).get('/api/v1/products?limit=50');
+    const collegeBook = booksRes.body.data.products.find(
+      (p: { pickupAddressId?: { pincode: string } }) => p.pickupAddressId?.pincode === '700073'
+    );
+    expect(collegeBook).toBeTruthy();
+
+    await request(app)
+      .post('/api/v1/cart/items')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .send({ productId: collegeBook._id, quantity: 1 });
+
+    // Query unified delivery options from College St (700073) to Park St (700016, ~3.4 km)
+    const optsRes = await request(app)
+      .post('/api/v1/logistics/delivery-options')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .send({
+        deliveryAddress: {
+          addressLine1: '15 Park Street',
+          city: 'Kolkata',
+          state: 'West Bengal',
+          pincode: '700016',
+        },
+        paymentMethod: 'PREPAID',
+        groups: [
+          {
+            sellerId: collegeBook.sellerId._id,
+            pickupAddressId: collegeBook.pickupAddressId._id,
+            items: [{ productId: collegeBook._id, quantity: 1 }],
+          },
+        ],
+      });
+    expect(optsRes.status).toBe(200);
+    const group = optsRes.body.data.quotes[0];
+    const quickOpt = group.options.find(
+      (o: { bookingChannel: string }) => o.bookingChannel === 'SHIPROCKET_QUICK'
+    );
+    expect(quickOpt).toBeTruthy();
+    expect(quickOpt.provider).toBe('shiprocket_quick');
+    expect(quickOpt.isMock).toBe(true);
+
+    // Place order selecting SHIPROCKET_QUICK
+    const orderRes = await request(app)
+      .post('/api/v1/orders')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .send({
+        idempotencyKey: `quick-test-${Date.now()}`,
+        paymentMethod: 'PREPAID_MOCK',
+        deliveryAddress: {
+          contactName: 'Ayan Buyer',
+          phone: '9876543210',
+          addressLine1: '15 Park Street',
+          city: 'Kolkata',
+          state: 'West Bengal',
+          pincode: '700016',
+          country: 'India',
+        },
+        fulfillments: [
+          {
+            sellerId: collegeBook.sellerId._id,
+            pickupAddressId: collegeBook.pickupAddressId._id,
+            unifiedQuoteId: group.unifiedQuoteId,
+            selectedOptionQuoteId: quickOpt.quoteId,
+            items: [{ productId: collegeBook._id, quantity: 1 }],
+          },
+        ],
+      });
+    expect(orderRes.status).toBe(201);
+    const fulfillment = orderRes.body.data.order.fulfillmentOrderIds[0];
+    expect(fulfillment.selectedLogisticsProvider).toBe('shiprocket_quick');
+    expect(fulfillment.bookingChannel).toBe('SHIPROCKET_QUICK');
+
+    // Seller lifecycle: accept -> preparing -> ready -> dispatch
+    const acc = await request(app)
+      .post(`/api/v1/seller/fulfillments/${fulfillment._id}/accept`)
+      .set('Authorization', `Bearer ${sellerToken}`);
+    expect(acc.status).toBe(200);
+
+    const prep = await request(app)
+      .post(`/api/v1/seller/fulfillments/${fulfillment._id}/preparing`)
+      .set('Authorization', `Bearer ${sellerToken}`);
+    expect(prep.status).toBe(200);
+
+    const ready = await request(app)
+      .post(`/api/v1/seller/fulfillments/${fulfillment._id}/ready`)
+      .set('Authorization', `Bearer ${sellerToken}`);
+    expect(ready.status).toBe(200);
+
+    const disp = await request(app)
+      .post(`/api/v1/seller/fulfillments/${fulfillment._id}/dispatch`)
+      .set('Authorization', `Bearer ${sellerToken}`)
+      .send({ writeAuthorized: false });
+    expect(disp.status).toBe(200);
+    expect(disp.body.data.shipment.logisticsProvider).toBe('shiprocket_quick');
+    expect(disp.body.data.shipment.bookingChannel).toBe('SHIPROCKET_QUICK');
+
+    // Tracking & Cancellation
+    const track = await request(app)
+      .get(`/api/v1/logistics/shipments/${disp.body.data.shipment._id}/tracking`)
+      .set('Authorization', `Bearer ${buyerToken}`);
+    expect(track.status).toBe(200);
+    expect(track.body.data.shipment.logisticsProvider).toBe('shiprocket_quick');
+
+    const cancel = await request(app)
+      .post(`/api/v1/orders/${orderRes.body.data.order._id}/cancel`)
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .send({ fulfillmentOrderId: fulfillment._id, reason: 'Testing Quick cancellation' });
+    expect(cancel.status).toBe(200);
+    expect(cancel.body.data.cancelled[0].status).toBe('CANCELLED');
+  });
+
+  it('Tests exchange order workflow in mock mode and enforces live-write guard', async () => {
+    const excTest = await request(app)
+      .post('/api/v1/admin/logistics/shiprocket/test-exchange')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ mode: 'mock', buyerPickupPincode: '743165', sellerPincode: '700073' });
+    expect(excTest.status).toBe(200);
+    expect(excTest.body.data.result.isSimulated).toBe(true);
+
+    const roProvider = new ShiprocketProvider('live_readonly');
+    await expect(
+      roProvider.createExchangeOrder({
+        exchangeOrderId: 'EXC-GUARD-1',
+        returnOrderId: 'RET-GUARD-1',
+        orderDate: '2026-12-23 10:00',
+        sellerPickupLocationId: 'CollegeStreet_Primary',
+        sellerShippingLocationId: 'CollegeStreet_Primary',
+        paymentMethod: 'Prepaid',
+        buyerShippingFirstName: 'Buyer',
+        buyerShippingEmail: 'b@example.com',
+        buyerShippingAddress: '42 Station Rd',
+        buyerShippingCity: 'Naihati',
+        buyerShippingState: 'West Bengal',
+        buyerShippingPincode: '743165',
+        buyerShippingPhone: '9876543210',
+        orderItems: [{ name: 'Book', sku: 'S1', units: 1, sellingPrice: 350 }],
+        subTotal: 350,
+        parcel: { weightKg: 0.5, lengthCm: 22, breadthCm: 15, heightCm: 4, declaredValue: 350 },
+        writeAuthorized: true,
+      })
+    ).rejects.toThrow(/Live writes are disabled/);
+  });
 });
 

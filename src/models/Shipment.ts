@@ -7,7 +7,8 @@ export interface IShipment extends Document {
   sellerId: mongoose.Types.ObjectId;
   buyerId: mongoose.Types.ObjectId;
   logisticsProvider: ProviderName;
-  provider?: 'shiprocket' | 'porter';
+  provider?: 'shiprocket' | 'porter' | 'shiprocket_quick';
+  bookingChannel?: string;
   operatingMode: OperatingMode;
   executionMode?: OperatingMode;
   isSimulated: boolean;
@@ -76,8 +77,9 @@ const shipmentSchema = new Schema<IShipment>(
     parentOrderId: { type: Schema.Types.ObjectId, ref: 'Order', required: true, index: true },
     sellerId: { type: Schema.Types.ObjectId, ref: 'Seller', required: true, index: true },
     buyerId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
-    logisticsProvider: { type: String, enum: ['mock', 'shiprocket', 'porter'], required: true, index: true },
-    provider: { type: String, enum: ['shiprocket', 'porter'], index: true },
+    logisticsProvider: { type: String, enum: ['mock', 'shiprocket', 'porter', 'shiprocket_quick'], required: true, index: true },
+    provider: { type: String, enum: ['shiprocket', 'porter', 'shiprocket_quick'], index: true },
+    bookingChannel: { type: String },
     operatingMode: { type: String, enum: ['mock', 'live_readonly', 'live_write'], required: true },
     executionMode: { type: String, enum: ['mock', 'live_readonly', 'live_write'] },
     isSimulated: { type: Boolean, required: true, default: true },
